@@ -64,6 +64,10 @@ func TestS3StoreMockCRUDAndSigV4(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case http.MethodGet:
 			if r.URL.Query().Get("list-type") == "2" {
+				if r.URL.Path != "/mybucket" && r.URL.Path != "/mybucket/" {
+					http.Error(w, "ListObjectsV2 must target bucket root, got "+r.URL.Path, http.StatusNotFound)
+					return
+				}
 				prefix := r.URL.Query().Get("prefix")
 				var sb strings.Builder
 				sb.WriteString(`<ListBucketResult><IsTruncated>false</IsTruncated>`)

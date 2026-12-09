@@ -114,8 +114,20 @@ func (s *S3) objectURL(key string, query url.Values) string {
 	return base
 }
 
-func (s *S3) do(ctx context.Context, method, key string, query url.Values, body []byte) (*http.Response, error) {
-	u := s.objectURL(key, query)
+func (s *S3) bucketURL(query url.Values) string {
+	var base string
+	if s.PathStyle {
+		base = fmt.Sprintf("%s/%s", s.Endpoint, s.Bucket)
+	} else {
+		base = s.Endpoint + "/"
+	}
+	if len(query) > 0 {
+		base += "?" + canonicalQuery(query)
+	}
+	return base
+}
+
+func (s *S3) doURL(ctx context.Context, method, u string, body []byte) (*http.Response, error) {
 	var r io.Reader
 	if body != nil {
 		r = bytes.NewReader(body)
@@ -129,6 +141,10 @@ func (s *S3) do(ctx context.Context, method, key string, query url.Values, body 
 	}
 	s.signV4(req, body)
 	return s.Client.Do(req)
+}
+
+func (s *S3) do(ctx context.Context, method, key string, query url.Values, body []byte) (*http.Response, error) {
+	return s.doURL(ctx, method, s.objectURL(key, query), body)
 }
 
 func (s *S3) Get(ctx context.Context, key string) ([]byte, error) {
@@ -192,7 +208,7 @@ func (s *S3) List(ctx context.Context, prefix string) ([]string, error) {
 		if token != "" {
 			q.Set("continuation-token", token)
 		}
-		resp, err := s.do(ctx, http.MethodGet, "", q, nil)
+		resp, err := s.doURL(ctx, http.MethodGet, s.bucketURL(q), nil)
 		if err != nil {
 			return nil, err
 		}
