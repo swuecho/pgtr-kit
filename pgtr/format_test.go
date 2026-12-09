@@ -253,3 +253,102 @@ func TestWalkDeltaAndABASafety(t *testing.T) {
 		t.Fatalf("reused block 3 MUST be in Delta (ABA safety), got delta=%v", w2.Delta)
 	}
 }
+
+func TestWalkLevel1IndirectDir(t *testing.T) {
+	// Layout with a level-1 (2-level indirect) PfDir:
+	// 0,1: PfHead
+	// 2: relation page 0
+	// 3: relation page 1
+	// 4: PfMap (ptrs: [2, 3])
+	// 5: child PfDir (level 0, ptr: [4])
+	// 6: parent PfDir (level 1, ptr: [5])
+	// 7: fork_stream (nblocks=2, dirblk=6)
+	// 8: PfRoot 1 (gen=1, fork_stream=7, file_stream=0)
+	// 9: root_list
+	const hwm = 10
+	p := filepath.Join(t.TempDir(), "level1.pgtr")
+	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Truncate(hwm * BlckSz)
+	writeBlk := func(blk uint32, b []byte) {
+		if _, err := f.WriteAt(b, int64(blk)*BlckSz); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeBlk(2, make([]byte, BlckSz))
+	writeBlk(3, make([]byte, BlckSz))
+
+	mblk := make([]byte, BlckSz)
+	binary.LittleEndian.PutUint32(mblk[16:20], 2)
+	binary.LittleEndian.PutUint32(mblk[20:24], 3)
+	SealMeta(mblk, KindMap, 1)
+	writeBlk(4, mblk)
+
+	childDir := make([]byte, BlckSz)
+	binary.LittleEndian.PutUint32(childDir[16:20], 1) // count
+	binary.LittleEndian.PutUint32(childDir[20:24], 0) // level 0
+	binary.LittleEndian.PutUint32(childDir[24:28], 4) // PfMap blk 4
+	SealMeta(childDir, KindDir, 1)
+	writeBlk(5, childDir)
+
+	parentDir := make([]byte, BlckSz)
+	binary.LittleEndian.PutUint32(parentDir[16:20], 1) // count
+	binary.LittleEndian.PutUint32(parentDir[20:24], 1) // level 1 (2-level indirect)
+	binary.LittleEndian.PutUint32(parentDir[24:28], 5) // child PfDir blk 5
+	SealMeta(parentDir, KindDir, 1)
+	writeBlk(6, parentDir)
+
+	frec := make([]byte, ForkRecSize)
+	binary.LittleEndian.PutUint32(frec[0:4], 1663)
+	binary.LittleEndian.PutUint32(frec[4:8], 5)
+	binary.LittleEndian.PutUint32(frec[8:12], 16384)
+	binary.LittleEndian.PutUint32(frec[16:20], 2) // nblocks
+	binary.LittleEndian.PutUint32(frec[20:24], 6) // level-1 dirblk
+	fs := EncodeStreamBlock(frec, 0, 1)
+	writeBlk(7, fs[:])
+
+	rblk := make([]byte, BlckSz)
+	binary.LittleEndian.PutUint32(rblk[64:68], hwm)
+	binary.LittleEndian.PutUint32(rblk[68:72], 7) // fork_stream
+	binary.LittleEndian.PutUint32(rblk[76:80], 1) // nforks
+	SealMeta(rblk, KindRoot, 1)
+	writeBlk(8, rblk)
+
+	e1 := EncodeRootEnt(RootEnt{Blk: 8, Gen: 1, TimeUS: 1000})
+	lb := EncodeStreamBlock(e1[:], 0, 1)
+	writeBlk(9, lb[:])
+
+	hb := EncodeHead(&Head{
+		Gen: 1, Seq: 2, HeadRoot: 8, TopRoot: 8,
+		FileHWM: hwm, RootList: 9, NRoots: 1, MaxTLI: 1, LastGen: 1,
+	})
+	writeBlk(0, hb[:])
+	writeBlk(1, hb[:])
+	f.Close()
+
+	c, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	h, err := c.BestHead()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := c.WalkAll(h)
+	if err != nil {
+		t.Fatalf("WalkAll level-1 dir: %v", err)
+	}
+	// Every block 2..9 must be discovered!
+	if len(w.Blocks) != 8 {
+		t.Fatalf("expected 8 reachable blocks [2..9], got %v", w.Blocks)
+	}
+	for i, want := range []uint32{2, 3, 4, 5, 6, 7, 8, 9} {
+		if w.Blocks[i] != want {
+			t.Fatalf("blocks[%d] = %d, want %d (all=%v)", i, w.Blocks[i], want, w.Blocks)
+		}
+	}
+}

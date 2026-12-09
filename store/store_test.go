@@ -127,3 +127,43 @@ func TestS3StoreMockCRUDAndSigV4(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
 }
+
+func TestS3StoreRetriesTransient503(t *testing.T) {
+	var mu sync.Mutex
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		n := attempts
+		mu.Unlock()
+		if n <= 2 {
+			http.Error(w, "slow down", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("recovered"))
+	}))
+	defer srv.Close()
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "k")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "s")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
+
+	st, err := Open("s3://bucket/prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Get(context.Background(), "packs/p0.pack.gz")
+	if err != nil {
+		t.Fatalf("expected retry to succeed, got err: %v", err)
+	}
+	if string(got) != "recovered" {
+		t.Fatalf("got %q, want recovered", string(got))
+	}
+	mu.Lock()
+	if attempts != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts)
+	}
+	mu.Unlock()
+}

@@ -127,20 +127,48 @@ func (s *S3) bucketURL(query url.Values) string {
 	return base
 }
 
+func isRetryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusInternalServerError ||
+		code == http.StatusBadGateway || code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
+
 func (s *S3) doURL(ctx context.Context, method, u string, body []byte) (*http.Response, error) {
-	var r io.Reader
-	if body != nil {
-		r = bytes.NewReader(body)
+	backoffs := []time.Duration{50 * time.Millisecond, 150 * time.Millisecond, 350 * time.Millisecond}
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		var r io.Reader
+		if body != nil {
+			r = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, u, r)
+		if err != nil {
+			return nil, err
+		}
+		if body != nil {
+			req.ContentLength = int64(len(body))
+		}
+		s.signV4(req, body)
+		resp, err := s.Client.Do(req)
+		if err == nil {
+			if !isRetryableStatus(resp.StatusCode) || attempt == len(backoffs) {
+				return resp, nil
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+		} else {
+			lastErr = err
+			if ctx.Err() != nil || attempt == len(backoffs) {
+				return nil, lastErr
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoffs[attempt]):
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u, r)
-	if err != nil {
-		return nil, err
-	}
-	if body != nil {
-		req.ContentLength = int64(len(body))
-	}
-	s.signV4(req, body)
-	return s.Client.Do(req)
+	return nil, lastErr
 }
 
 func (s *S3) do(ctx context.Context, method, key string, query url.Values, body []byte) (*http.Response, error) {
